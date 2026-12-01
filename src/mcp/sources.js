@@ -411,16 +411,36 @@ export async function liJobs(query, { easyOnly = true, tpr = 86400, geoId = '920
     for (let pg = 0; pg < pages; pg++) {
       const u = `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(query)}&f_WT=2${easyOnly ? '&f_AL=true' : ''}&f_TPR=r${tpr}&sortBy=DD${geoId ? '&geoId=' + geoId : ''}&start=${pg * 25}`;
       await page.goto(u, { waitUntil: 'domcontentloaded', timeout: 40000 });
-      await SLEEP(3500);
-      // scroll the results list so all 25 cards render
-      for (let i = 0; i < 8; i++) {
-        await page.evaluate(() => { const li = document.querySelector('li[data-occludable-job-id]'); let s = li?.parentElement; while (s && s.scrollHeight <= s.clientHeight + 5) s = s.parentElement; (s || window).scrollBy?.(0, 900); }).catch(() => {});
-        await SLEEP(500);
+      await SLEEP(2500);
+      // LinkedIn now renders /jobs/search-results/. The list is no longer
+      // li[data-occludable-job-id]. Each card is a button; selecting it sets currentJobId.
+      await page.waitForFunction(
+        () => [...document.querySelectorAll('[role="button"][tabindex]')].some(el => /easy apply|posted \d+/i.test(el.innerText || '')),
+        { timeout: 15000 }
+      ).catch(() => {});
+      for (let i = 0; i < 4; i++) {
+        await page.evaluate(() => {
+          const card = [...document.querySelectorAll('[role="button"][tabindex]')].find(el => /posted \d+|easy apply/i.test(el.innerText || ''));
+          let s = card?.parentElement;
+          while (s && s.scrollHeight <= s.clientHeight + 5) s = s.parentElement;
+          (s || window).scrollBy?.(0, 900);
+        }).catch(() => {});
+        await SLEEP(400);
       }
-      const cards = await page.$$eval('li[data-occludable-job-id]', ls => ls.map(l => {
-        const t = l.innerText.split('\n').map(s => s.trim()).filter(Boolean);
-        return { id: l.getAttribute('data-occludable-job-id'), lines: t, text: t.join(' | ') };
-      })).catch(() => []);
+      const cards = [];
+      for (const card of await page.$$('[role="button"][tabindex]')) {
+        const raw = ((await card.innerText().catch(() => '')) || '').trim();
+        const flat = raw.replace(/\s+/g, ' ');
+        if (flat.length < 40 || flat.length > 450 || /workplace type|all filters/i.test(flat)) continue;
+        if (!/easy apply|posted \d+/i.test(flat)) continue;
+        await card.click({ timeout: 4000 }).catch(() => {});
+        await SLEEP(300);
+        const id = (page.url().match(/currentJobId=(\d+)/) || [])[1] || '';
+        if (!id) continue;
+        const lines = raw.split('\n').map(s => s.trim()).filter(Boolean);
+        cards.push({ id, lines, text: lines.join(' | ') });
+        if (cards.length >= 25) break;
+      }
       if (!cards.length) break;
       for (const c of cards) {
         const [title, company, location] = [c.lines[0], c.lines[1] === c.lines[0] ? c.lines[2] : c.lines[1], c.lines.find(l => /remote|\(|,/i.test(l)) || ''];
