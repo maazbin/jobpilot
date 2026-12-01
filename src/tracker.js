@@ -203,8 +203,21 @@ function absorbDiskJobStatuses(disk) {
   } catch { /* ignore */ }
 }
 
+/** Drop unactioned leads with no time or a time older than 24h. Sent and applied rows stay for dedup. */
+export function dropStaleOpenLeads(maxAgeMs = 24 * 3600e3) {
+  if (!db) return 0;
+  const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+  db.run(
+    `DELETE FROM jobs WHERE status IN ('new','skipped','draft','needs_manual','failed')
+       AND (posted_at IS NULL OR trim(posted_at) = '' OR posted_at < ?)`,
+    [cutoff]
+  );
+  return db.getRowsModified();
+}
+
 export function save() {
   absorbNewerAnswers();
+  dropStaleOpenLeads();
   fs.writeFileSync(DB_FILE, Buffer.from(db.export()));
   _lastSaveMs = Date.now();
 }
