@@ -13,7 +13,7 @@ import { launchChrome } from './mcp/chrome.js';
 import { verifyLogins } from './agent/browser.js';
 import { initDB, upsertJobs, setStatus, setFields, bumpAttempt, logEmail, log, getJob,
   alreadyEmailed, alreadyApplied, alreadyConnected, logConnect, rows, doneToday, isFakeEmail } from './tracker.js';
-import { liPosts, liJobs, hnHiring, publicBoards, xPosts, relToIso } from './mcp/sources.js';
+import { liPosts, liJobs, hnHiring, publicBoards, xPosts, relToIso, freshPostedAt, FRESH_HOURS } from './mcp/sources.js';
 import { easyApply } from './mcp/easyapply.js';
 import { applyForm } from './mcp/forms.js';
 import { connect } from './mcp/connect.js';
@@ -54,7 +54,7 @@ function emailDailyCap() {
 // borderline-but-real leads get dropped before we ever look at them — we'd rather see a
 // lead and let the CV/role guards decide than silently filter it out on a fuzzy score.
 const MIN_REL = { email: 0.15, easy_apply: 0.2, form: 0.25, connect: 0.3 };
-const MAX_AGE_DAYS = { email: 12, easy_apply: 4, form: 7, connect: 3 };
+// README: newest posts only. A blank posted_at used to pass this filter.
 // Per-lane pacing (ms, jittered). Heavy anti-restriction pacing is reserved for the Easy-Apply
 // path only (see easyApplyCooldownRange). The mailer has its OWN brisk pace (emailPaceRange,
 // profile knob limits.emailPaceMs) because email carries no LinkedIn-restriction risk — only
@@ -190,9 +190,9 @@ const needsLogin = site => !!(state.loginNeeded && state.loginNeeded[site]); // 
 
 // ── queue selector (shared) ──────────────────────────────────────────────────
 function queue(channel, limit = 25) {
-  const minPosted = new Date(Date.now() - MAX_AGE_DAYS[channel] * 86400e3).toISOString();
+  const minPosted = new Date(Date.now() - FRESH_HOURS * 3600e3).toISOString();
   const candidates = rows(`SELECT * FROM jobs WHERE status='new' AND channel=? AND relevance>=? AND COALESCE(attempts,0)<3
-     AND (posted_at='' OR posted_at IS NULL OR posted_at>=?)
+     AND posted_at>=?
      ORDER BY ${channel === 'email' ? "CASE WHEN source='linkedin_post' THEN 0 ELSE 1 END," : ''}
        CASE WHEN posted_at='' OR posted_at IS NULL THEN 1 ELSE 0 END, posted_at DESC, relevance DESC LIMIT ?`,
     [channel, MIN_REL[channel], minPosted, limit * 3]).filter(locationAllowed);
@@ -253,7 +253,7 @@ function locationAllowed(job) {
 
 // ── ingest helper ────────────────────────────────────────────────────────────
 function ingest(leads) {
-  const scoped = leads.filter(locationAllowed);
+  const scoped = leads.filter(l => freshPostedAt(l.postedAt || l.posted_at) && locationAllowed(l));
   const excluded = l => isExcludedCompany(`${l.company || ''} ${l.role || ''} ${l.description || ''}`);
   const good = scoped.filter(l => !l.skip && !l.alreadyApplied && !excluded(l));
   const skip = scoped.filter(l => (l.skip || excluded(l)) && !l.alreadyApplied).map(l => ({ ...l, status: 'skipped', skipWhy: l.skipWhy || 'company excluded by profile' }));
@@ -308,8 +308,8 @@ async function scout() {
       //    flow is noisy and low-yield. Un-starvation comes from HN/Boards getting more turns,
       //    never from re-enabling Reddit.
       const web = [
-        ['HN', () => hnHiring({ maxAgeHours: 240 })],
-        ['Boards', () => publicBoards({ maxAgeHours: 72 })],
+        ['HN', () => hnHiring({ maxAgeHours: FRESH_HOURS })],
+        ['Boards', () => publicBoards({ maxAgeHours: FRESH_HOURS })],
       ];
       for (const [wname, wfn] of web) {
         beat('scout', 'web: ' + wname);

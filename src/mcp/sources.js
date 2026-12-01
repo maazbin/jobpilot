@@ -10,6 +10,15 @@ import { getContext } from '../agent/browser.js';
 import { getProfile, excludedCompanyMatch } from '../profile.js';
 import { isBadEmail } from '../tracker.js';
 
+// A lead with no time is not fresh. Callers were stamping "now" and keeping
+// boards for 72h or 10 days, so old posts reached the four channels.
+export const FRESH_HOURS = 24;
+export function freshPostedAt(iso, maxAgeHours = FRESH_HOURS) {
+  const t = Date.parse(iso || '');
+  if (!Number.isFinite(t)) return false;
+  return t >= Date.now() - maxAgeHours * 3600e3;
+}
+
 // Which leads stay in the queue.
 // Keep a remote role with no country allow-list (a timezone overlap is fine),
 // or a role that offers visa sponsorship or relocation in a place this profile lists.
@@ -337,6 +346,7 @@ export async function xPosts(query, { max = 12 } = {}) {
       const emails = [...new Set(emailsIn(r.text))].filter(e => !isBadEmail(e));
       const labeled = r.text.match(/role:\s*([^\n|]{3,80})/i);
       const role = (labeled ? labeled[1] : guessRole(r.text) || '').replace(/\s+/g, ' ').trim();
+      if (!freshPostedAt(r.time)) { skipped++; continue; }
       const s = score(r.text, role || r.text.slice(0, 80));
       if (s.skip) skipped++;
       const handle = (r.handle || '').replace(/^@/, '');
@@ -351,7 +361,7 @@ export async function xPosts(query, { max = 12 } = {}) {
         postUrl: r.url,
         posterUrl: handle ? `https://x.com/${handle}` : '',
         posterName: r.display || handle,
-        postedAt: r.time || new Date().toISOString(),
+        postedAt: r.time,
         postedRaw: r.time,
         description: r.text.slice(0, 2000),
         channel: emails[0] ? 'email' : handle ? 'dm' : 'none',
@@ -426,7 +436,7 @@ export async function liJobs(query, { easyOnly = true, tpr = 86400, geoId = '920
 }
 
 // ── Hacker News "Who is hiring?" (newest comments first, emails extracted) ───
-export async function hnHiring({ maxAgeHours = 24 * 10 } = {}) {
+export async function hnHiring({ maxAgeHours = FRESH_HOURS } = {}) {
   console.error('[scrape] hnHiring: fetching latest thread list');
   let s;
   try {
@@ -485,7 +495,7 @@ export async function hnHiring({ maxAgeHours = 24 * 10 } = {}) {
 }
 
 // ── Reddit hiring posts (public JSON, newest first) ──────────────────────────
-export async function redditHiring({ subs = ['forhire', 'remotejs', 'jobbit', 'PythonJobs', 'MachineLearningJobs', 'hiring', 'RemoteJobs'], maxAgeHours = 72 } = {}) {
+export async function redditHiring({ subs = ['forhire', 'remotejs', 'jobbit', 'PythonJobs', 'MachineLearningJobs', 'hiring', 'RemoteJobs'], maxAgeHours = FRESH_HOURS } = {}) {
   console.error('[scrape] redditHiring: starting');
   const leads = []; const since = Date.now() / 1000 - maxAgeHours * 3600;
   // Reddit 403s non-browser clients → fetch the JSON from inside the user's Chrome.
@@ -536,13 +546,13 @@ export async function redditHiring({ subs = ['forhire', 'remotejs', 'jobbit', 'P
 }
 
 // ── Public remote boards (fresh, filtered) ───────────────────────────────────
-export async function publicBoards({ maxAgeHours = 72 } = {}) {
+export async function publicBoards({ maxAgeHours = FRESH_HOURS } = {}) {
   console.error('[scrape] publicBoards: starting');
   const since = Date.now() - maxAgeHours * 3600e3;
   const leads = [];
   const counts = {}; // per-board counts for diagnostics
   const push = (src, title, company, url, desc, dateMs, applyUrl = '') => {
-    if (!title || !url || (dateMs && dateMs < since)) return;
+    if (!title || !url || !Number.isFinite(dateMs) || dateMs < since) return;
     const text = `${title} ${company} ${desc}`; const sc = score(text, title); const emails = emailsIn(desc, { needContext: true });
     leads.push({ source: src, role: title, company, url, email: emails[0] || '', emails, applyUrl: applyUrl || url, description: desc.slice(0, 2000),
       postedAt: dateMs ? new Date(dateMs).toISOString() : '', channel: emails[0] ? 'email' : 'form', portal: emails[0] ? 'email' : detectPortal(applyUrl || url), relevance: sc.rel, skip: sc.skip, skipWhy: sc.why, remote: true });
@@ -592,7 +602,7 @@ export async function publicBoards({ maxAgeHours = 72 } = {}) {
       if (!title || !link || !PK_TECH.test(title)) continue;
       const loc = [city, country].filter(Boolean).join(', ');
       // carry city/country into the description so the Pakistan filter + score() see the geo
-      push('mustakbil', title, company, link, `${desc} — ${loc}`.trim(), pubDate ? Date.parse(pubDate) : Date.now() - 12 * 3600e3, link);
+      push('mustakbil', title, company, link, `${desc} — ${loc}`.trim(), pubDate ? Date.parse(pubDate) : NaN, link);
       kept++;
     }
     console.error(`[scrape] publicBoards: mustakbil → ${kept} tech leads kept`);
