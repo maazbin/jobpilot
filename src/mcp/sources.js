@@ -614,8 +614,12 @@ export async function publicBoards({ maxAgeHours = FRESH_HOURS } = {}) {
     }
     return NaN;
   };
+  const catalogHost = /jobicy\.com|himalayas\.app|remotive\.com|remoteok\.com/i;
   const clock = async (feedMs, html, pageUrl) => {
     const ats = atsUrl(`${html || ''}\n${pageUrl || ''}`);
+    // A catalog index time is not the role's publish time. Keep the row only
+    // when the employer ATS page has its own clock.
+    if (!ats && catalogHost.test(pageUrl || '')) return { dateMs: NaN, applyUrl: '' };
     if (!ats) return { dateMs: aggregatorClock(feedMs, null), applyUrl: pageUrl || '' };
     return { dateMs: aggregatorClock(feedMs, await employerMs(ats)), applyUrl: ats };
   };
