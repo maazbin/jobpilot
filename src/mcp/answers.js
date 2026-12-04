@@ -183,6 +183,29 @@ export function salaryFor(q, p, numeric = false) {
  * @param {boolean} [opts.numeric] - true = only return a parseable number string
  * @returns {string|null}
  */
+// Education fields (major, university, graduation year) are asked by nearly every ATS form, but
+// the profile stores education as one free-text line from the CV. Parse the parts once so those
+// questions are answered instead of parking an otherwise-complete application.
+function eduParts(p) {
+  const e = String(p.education || '').replace(/\s+/g, ' ').trim();
+  if (!e) return { major: '', uni: '', year: '' };
+  const years = e.match(/\b(?:19|20)\d{2}\b/g) || [];
+  let uni = '';
+  const at = e.search(/\b(?:university|college|institute|academy)\b/i);
+  if (at >= 0) {
+    const before = e.lastIndexOf(',', at);
+    const end = e.indexOf('(', at);
+    uni = e.slice(before >= 0 ? before + 1 : 0, end >= 0 ? end : e.length)
+      .replace(/[()]/g, ' ').replace(/\s+/g, ' ').replace(/^[,\s]+|[,\s]+$/g, '').trim();
+  }
+  const major = (e.match(/(?:bachelor|master|b\.?s\.?|m\.?s\.?|bsc|msc|degree)[^,]*?\b(?:of|in)\s+([^,()]+)/i) || [])[1] || '';
+  return {
+    major: major.trim(),
+    uni: uni.replace(/^[,\s]+|[,\s]+$/g, ''),
+    year: years.length ? years[years.length - 1] : '',
+  };
+}
+
 export function textAnswer(question, { numeric = false } = {}) {
   const p = getProfile();
   const q = (question || '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -271,6 +294,12 @@ export function textAnswer(question, { numeric = false } = {}) {
     derived = p.location || null; basis = 'location from profile';
   } else if (/country/.test(q)) {
     derived = p.country || (p.location || '').split(',').pop().trim() || null; basis = 'country from profile';
+  } else if (/university|college|institution|school name|alma mater/.test(q)) {
+    derived = eduParts(p).uni || null; basis = 'education from CV';
+  } else if (/\bmajor\b|field of study|area of study|discipline|speciali[sz]ation/.test(q)) {
+    derived = eduParts(p).major || null; basis = 'education from CV';
+  } else if (/graduat|year of (completion|passing)|completion year|degree year/.test(q)) {
+    derived = eduParts(p).year || null; basis = 'education from CV';
   } else if (/notice period|how soon|start date|when can you start|availability to start/.test(q)) {
     const daysOnly = /notice period[^?]*\bdays?\b/.test(q);
     derived = numeric || daysOnly
