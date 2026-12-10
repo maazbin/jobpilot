@@ -10,6 +10,21 @@ import { getContext } from '../agent/browser.js';
 import { getProfile, excludedCompanyMatch } from '../profile.js';
 import { isBadEmail } from '../tracker.js';
 
+// A lead with no time is not fresh. Callers were stamping "now" and keeping
+// boards for 72h or 10 days, so old posts reached the four channels.
+export const FRESH_HOURS = 24;
+export function freshPostedAt(iso, maxAgeHours = FRESH_HOURS) {
+  const t = Date.parse(iso || '');
+  if (!Number.isFinite(t)) return false;
+  return t >= Date.now() - maxAgeHours * 3600e3;
+}
+
+// Catalog index time is not the role's publish time. null keeps the feed clock. NaN drops the row.
+export function aggregatorClock(feedMs, employerMs) {
+  if (employerMs == null) return feedMs;
+  return Number.isFinite(employerMs) ? employerMs : NaN;
+}
+
 // Which leads stay in the queue.
 // Keep a remote role with no country allow-list (a timezone overlap is fine),
 // or a role that offers visa sponsorship or relocation in a place this profile lists.
@@ -260,6 +275,7 @@ export async function liPosts(query, { maxScroll = 6, datePosted = 'past-24h' } 
     for (const r of raw) {
       const text = r.txt;
       const time = (text.match(/\n\s*(\d+\s*(?:m|h|d|w|mo|yr))\s*[•·\n]/) || text.match(/\b(\d+\s*(?:m|h|d|w|mo))\s*•/) || [])[1] || '';
+      if (!freshPostedAt(relToIso(time))) { skipped++; continue; }
       const mailto = r.links.filter(h => h.startsWith('mailto:')).map(h => decodeURIComponent(h.slice(7).split('?')[0]).toLowerCase());
       const emails = [...new Set([...mailto, ...emailsIn(text)])].filter(e => !isBadEmail(e));
       const ext = r.links.map(h => { try { const u = new URL(h); return u.pathname.startsWith('/safety/go') ? decodeURIComponent(u.searchParams.get('url') || '') : h; } catch { return ''; } })
@@ -299,8 +315,8 @@ export async function liPosts(query, { maxScroll = 6, datePosted = 'past-24h' } 
 }
 
 // ── X hiring posts (signed-in search, latest) ────────────────────────────────
-// Reads the live search. A login wall is not a result. Email in the post is the
-// email channel; otherwise the author handle is a message on X.
+// Reads the live search. A login wall is not a result. Email is the email
+// channel. An apply link is the employer form. Anything else is not a channel.
 export async function xPosts(query, { max = 12 } = {}) {
   console.error('[scrape] xPosts: starting, query=' + query);
   let ctx, page;
@@ -326,7 +342,8 @@ export async function xPosts(query, { max = 12 } = {}) {
         const time = a.querySelector('time')?.getAttribute('datetime') || '';
         const handle = (name.match(/@\w+/) || [''])[0];
         const display = name.split('\n').map(s => s.trim()).find(s => s && !s.startsWith('@')) || '';
-        return { text, display, handle, url: link ? link.href.split('?')[0] : '', time };
+        const links = [...a.querySelectorAll('a[href]')].map(el => el.href).filter(h => h && !/https?:\/\/(x|twitter)\.com\//i.test(h));
+        return { text, display, handle, url: link ? link.href.split('?')[0] : '', time, links };
       }).filter(r => r.text);
     }, max);
     const leads = [];
@@ -337,6 +354,9 @@ export async function xPosts(query, { max = 12 } = {}) {
       const emails = [...new Set(emailsIn(r.text))].filter(e => !isBadEmail(e));
       const labeled = r.text.match(/role:\s*([^\n|]{3,80})/i);
       const role = (labeled ? labeled[1] : guessRole(r.text) || '').replace(/\s+/g, ' ').trim();
+      if (!freshPostedAt(r.time)) { skipped++; continue; }
+      const applyBlob = `${r.text}\n${(r.links || []).join('\n')}`;
+      const applyUrl = (applyBlob.match(/https?:\/\/[^\s"'<>]*(?:greenhouse\.io|ashbyhq\.com|jobs\.lever\.co|workable\.com)[^\s"'<>]*/i) || [])[0]?.replace(/[),.;]+$/, '') || '';
       const s = score(r.text, role || r.text.slice(0, 80));
       if (s.skip) skipped++;
       const handle = (r.handle || '').replace(/^@/, '');
@@ -347,15 +367,15 @@ export async function xPosts(query, { max = 12 } = {}) {
         url: r.url || (handle ? `https://x.com/${handle}` : `x:${emails[0] || r.text.slice(0, 40)}`),
         email: emails[0] || '',
         emails,
-        applyUrl: '',
+        applyUrl,
         postUrl: r.url,
         posterUrl: handle ? `https://x.com/${handle}` : '',
         posterName: r.display || handle,
-        postedAt: r.time || new Date().toISOString(),
+        postedAt: r.time,
         postedRaw: r.time,
         description: r.text.slice(0, 2000),
-        channel: emails[0] ? 'email' : handle ? 'dm' : 'none',
-        portal: emails[0] ? 'email' : 'x',
+        channel: emails[0] ? 'email' : applyUrl ? 'form' : 'none',
+        portal: emails[0] ? 'email' : applyUrl ? detectPortal(applyUrl) : 'x',
         relevance: s.rel,
         skip: s.skip,
         skipWhy: s.why,
@@ -391,24 +411,46 @@ export async function liJobs(query, { easyOnly = true, tpr = 86400, geoId = '920
     for (let pg = 0; pg < pages; pg++) {
       const u = `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(query)}&f_WT=2${easyOnly ? '&f_AL=true' : ''}&f_TPR=r${tpr}&sortBy=DD${geoId ? '&geoId=' + geoId : ''}&start=${pg * 25}`;
       await page.goto(u, { waitUntil: 'domcontentloaded', timeout: 40000 });
-      await SLEEP(3500);
-      // scroll the results list so all 25 cards render
-      for (let i = 0; i < 8; i++) {
-        await page.evaluate(() => { const li = document.querySelector('li[data-occludable-job-id]'); let s = li?.parentElement; while (s && s.scrollHeight <= s.clientHeight + 5) s = s.parentElement; (s || window).scrollBy?.(0, 900); }).catch(() => {});
-        await SLEEP(500);
+      await SLEEP(2500);
+      // LinkedIn now renders /jobs/search-results/. The list is no longer
+      // li[data-occludable-job-id]. Each card is a button; selecting it sets currentJobId.
+      await page.waitForFunction(
+        () => [...document.querySelectorAll('[role="button"][tabindex]')].some(el => /easy apply|posted \d+/i.test(el.innerText || '')),
+        { timeout: 15000 }
+      ).catch(() => {});
+      for (let i = 0; i < 4; i++) {
+        await page.evaluate(() => {
+          const card = [...document.querySelectorAll('[role="button"][tabindex]')].find(el => /posted \d+|easy apply/i.test(el.innerText || ''));
+          let s = card?.parentElement;
+          while (s && s.scrollHeight <= s.clientHeight + 5) s = s.parentElement;
+          (s || window).scrollBy?.(0, 900);
+        }).catch(() => {});
+        await SLEEP(400);
       }
-      const cards = await page.$$eval('li[data-occludable-job-id]', ls => ls.map(l => {
-        const t = l.innerText.split('\n').map(s => s.trim()).filter(Boolean);
-        return { id: l.getAttribute('data-occludable-job-id'), lines: t, text: t.join(' | ') };
-      })).catch(() => []);
+      const cards = [];
+      for (const card of await page.$$('[role="button"][tabindex]')) {
+        const raw = ((await card.innerText().catch(() => '')) || '').trim();
+        const flat = raw.replace(/\s+/g, ' ');
+        if (flat.length < 40 || flat.length > 450 || /workplace type|all filters/i.test(flat)) continue;
+        if (!/easy apply|posted \d+/i.test(flat)) continue;
+        await card.click({ timeout: 4000 }).catch(() => {});
+        await SLEEP(300);
+        const id = (page.url().match(/currentJobId=(\d+)/) || [])[1] || '';
+        if (!id) continue;
+        const lines = raw.split('\n').map(s => s.trim()).filter(Boolean);
+        cards.push({ id, lines, text: lines.join(' | ') });
+        if (cards.length >= 25) break;
+      }
       if (!cards.length) break;
       for (const c of cards) {
         const [title, company, location] = [c.lines[0], c.lines[1] === c.lines[0] ? c.lines[2] : c.lines[1], c.lines.find(l => /remote|\(|,/i.test(l)) || ''];
         const ago = (c.text.match(/(\d+\s+(?:minute|hour|day|week|month)s?\s+ago)/) || [])[1] || '';
+        const postedAt = relToIso(ago);
+        if (!freshPostedAt(postedAt)) continue;
         const s = score(`${title} ${company} ${location}`, title);
         out.push({
           source: easyOnly ? 'linkedin_easy' : 'linkedin_jobs', role: title, company, location, url: `https://www.linkedin.com/jobs/view/${c.id}/`, applyUrl: `https://www.linkedin.com/jobs/view/${c.id}/`,
-          postedAt: relToIso(ago) || (/within the past 24/i.test(c.text) ? new Date(Date.now() - 12 * 3600e3).toISOString() : ''), postedRaw: ago,
+          postedAt, postedRaw: ago,
           channel: /easy apply/i.test(c.text) ? 'easy_apply' : 'form', portal: 'linkedin', relevance: s.rel, skip: s.skip, skipWhy: s.why,
           alreadyApplied: /\bApplied\b/.test(c.text), remote: true,
         });
@@ -426,7 +468,7 @@ export async function liJobs(query, { easyOnly = true, tpr = 86400, geoId = '920
 }
 
 // ── Hacker News "Who is hiring?" (newest comments first, emails extracted) ───
-export async function hnHiring({ maxAgeHours = 24 * 10 } = {}) {
+export async function hnHiring({ maxAgeHours = FRESH_HOURS } = {}) {
   console.error('[scrape] hnHiring: fetching latest thread list');
   let s;
   try {
@@ -485,7 +527,7 @@ export async function hnHiring({ maxAgeHours = 24 * 10 } = {}) {
 }
 
 // ── Reddit hiring posts (public JSON, newest first) ──────────────────────────
-export async function redditHiring({ subs = ['forhire', 'remotejs', 'jobbit', 'PythonJobs', 'MachineLearningJobs', 'hiring', 'RemoteJobs'], maxAgeHours = 72 } = {}) {
+export async function redditHiring({ subs = ['forhire', 'remotejs', 'jobbit', 'PythonJobs', 'MachineLearningJobs', 'hiring', 'RemoteJobs'], maxAgeHours = FRESH_HOURS } = {}) {
   console.error('[scrape] redditHiring: starting');
   const leads = []; const since = Date.now() / 1000 - maxAgeHours * 3600;
   // Reddit 403s non-browser clients → fetch the JSON from inside the user's Chrome.
@@ -536,13 +578,13 @@ export async function redditHiring({ subs = ['forhire', 'remotejs', 'jobbit', 'P
 }
 
 // ── Public remote boards (fresh, filtered) ───────────────────────────────────
-export async function publicBoards({ maxAgeHours = 72 } = {}) {
+export async function publicBoards({ maxAgeHours = FRESH_HOURS } = {}) {
   console.error('[scrape] publicBoards: starting');
   const since = Date.now() - maxAgeHours * 3600e3;
   const leads = [];
   const counts = {}; // per-board counts for diagnostics
   const push = (src, title, company, url, desc, dateMs, applyUrl = '') => {
-    if (!title || !url || (dateMs && dateMs < since)) return;
+    if (!title || !url || !Number.isFinite(dateMs) || dateMs < since) return;
     const text = `${title} ${company} ${desc}`; const sc = score(text, title); const emails = emailsIn(desc, { needContext: true });
     leads.push({ source: src, role: title, company, url, email: emails[0] || '', emails, applyUrl: applyUrl || url, description: desc.slice(0, 2000),
       postedAt: dateMs ? new Date(dateMs).toISOString() : '', channel: emails[0] ? 'email' : 'form', portal: emails[0] ? 'email' : detectPortal(applyUrl || url), relevance: sc.rel, skip: sc.skip, skipWhy: sc.why, remote: true });
@@ -550,16 +592,59 @@ export async function publicBoards({ maxAgeHours = 72 } = {}) {
   };
   const get = async u => { try { const r = await fetch(u, { headers: { 'User-Agent': UA, Accept: 'application/json' }, timeout: 20000 }); if (!r.ok) { console.error(`[scrape] publicBoards: GET ${u} → ${r.status}`); return null; } return r.json(); } catch (e) { console.error(`[scrape] publicBoards: GET ${u} error: ${e.message}`); return null; } };
   const strip = h => (h || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&amp;/g, ' ').replace(/\s+/g, ' ');
+  const ashbyBoards = new Map();
+  const atsUrl = (html) => ((String(html || '').replace(/&amp;/g, '&').match(/https?:\/\/[^\s"'<>]*(?:ashbyhq\.com|greenhouse\.io|jobs\.lever\.co)[^\s"'<>]*/i) || [])[0] || '').replace(/[),.;]+$/, '');
+  const employerMs = async (url) => {
+    const u = decodeURIComponent(url);
+    const ash = u.match(/ashbyhq\.com\/([^/?#]+)\/([0-9a-f-]{36})/i);
+    if (ash) {
+      if (!ashbyBoards.has(ash[1])) ashbyBoards.set(ash[1], await get(`https://api.ashbyhq.com/posting-api/job-board/${ash[1]}`));
+      const job = (ashbyBoards.get(ash[1])?.jobs || []).find(j => String(j.id || '').toLowerCase() === ash[2].toLowerCase());
+      return Date.parse(job?.publishedAt || '');
+    }
+    const gh = u.match(/greenhouse\.io\/(?:[^/]+\/)?(?:job_app\/)?([^/?#]+)\/jobs\/(\d+)/i);
+    if (gh) {
+      const j = await get(`https://boards-api.greenhouse.io/v1/boards/${gh[1]}/jobs/${gh[2]}`);
+      return Date.parse(j?.first_published || j?.published_at || '');
+    }
+    const lv = u.match(/jobs\.lever\.co\/([^/?#]+)\/([0-9a-f-]{36})/i);
+    if (lv) {
+      const j = await get(`https://api.lever.co/v0/postings/${lv[1]}/${lv[2]}`);
+      return Date.parse(j?.createdAt || '');
+    }
+    return NaN;
+  };
+  const catalogHost = /jobicy\.com|himalayas\.app|remotive\.com|remoteok\.com/i;
+  const clock = async (feedMs, html, pageUrl) => {
+    const ats = atsUrl(`${html || ''}\n${pageUrl || ''}`);
+    // A catalog index time is not the role's publish time. Keep the row only
+    // when the employer ATS page has its own clock.
+    if (!ats && catalogHost.test(pageUrl || '')) return { dateMs: NaN, applyUrl: '' };
+    if (!ats) return { dateMs: aggregatorClock(feedMs, null), applyUrl: pageUrl || '' };
+    return { dateMs: aggregatorClock(feedMs, await employerMs(ats)), applyUrl: ats };
+  };
   for (const tag of ['devops', 'kubernetes', 'terraform', 'cloud', 'sre']) {
     const j = await get(`https://remoteok.com/api?tag=${tag}`);
-    for (const x of (j || []).slice(1)) push('remoteok', x.position, x.company, x.url, strip(x.description), Date.parse(x.date), x.apply_url);
+    for (const x of (j || []).slice(1)) {
+      const when = await clock(Date.parse(x.date), x.description, x.apply_url || x.url);
+      push('remoteok', x.position, x.company, x.url, strip(x.description), when.dateMs, when.applyUrl || x.apply_url);
+    }
   }
   const rm = await get('https://remotive.com/api/remote-jobs?category=software-dev&limit=150');
-  for (const x of rm?.jobs || []) push('remotive', x.title, x.company_name, x.url, strip(x.description), Date.parse(x.publication_date));
+  for (const x of rm?.jobs || []) {
+    const when = await clock(Date.parse(x.publication_date), x.description, x.url);
+    push('remotive', x.title, x.company_name, x.url, strip(x.description), when.dateMs, when.applyUrl);
+  }
   const jb = await get('https://jobicy.com/api/v2/remote-jobs?count=50&industry=engineering');
-  for (const x of jb?.jobs || []) push('jobicy', x.jobTitle, x.companyName, x.url, strip(x.jobDescription), Date.parse(x.pubDate));
+  for (const x of jb?.jobs || []) {
+    const when = await clock(Date.parse(x.pubDate), x.jobDescription, x.url);
+    push('jobicy', x.jobTitle, x.companyName, x.url, strip(x.jobDescription), when.dateMs, when.applyUrl);
+  }
   const hm = await get('https://himalayas.app/jobs/api?limit=100');
-  for (const x of hm?.jobs || []) push('himalayas', x.title, x.companyName, x.applicationLink || x.guid, strip(x.description || x.excerpt), (x.pubDate || 0) * 1000);
+  for (const x of hm?.jobs || []) {
+    const when = await clock((x.pubDate || 0) * 1000, x.description || x.excerpt, x.applicationLink || x.guid);
+    push('himalayas', x.title, x.companyName, x.applicationLink || x.guid, strip(x.description || x.excerpt), when.dateMs, when.applyUrl);
+  }
 
   // ── Pakistani job boards ──────────────────────────────────────────────────
   // Helper to fetch XML/text (not JSON)
@@ -592,7 +677,7 @@ export async function publicBoards({ maxAgeHours = 72 } = {}) {
       if (!title || !link || !PK_TECH.test(title)) continue;
       const loc = [city, country].filter(Boolean).join(', ');
       // carry city/country into the description so the Pakistan filter + score() see the geo
-      push('mustakbil', title, company, link, `${desc} — ${loc}`.trim(), pubDate ? Date.parse(pubDate) : Date.now() - 12 * 3600e3, link);
+      push('mustakbil', title, company, link, `${desc} — ${loc}`.trim(), pubDate ? Date.parse(pubDate) : NaN, link);
       kept++;
     }
     console.error(`[scrape] publicBoards: mustakbil → ${kept} tech leads kept`);
